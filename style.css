@@ -88,3 +88,14 @@ label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px
   #print-area { display: block !important; text-align: center; }
   #print-area svg { width: 90%; }
 }
+.last4 { font-size: 22px; font-weight: 700; letter-spacing: 1px; color: var(--ink); }
+.remarks > div { padding: 8px 0; border-top: 1px solid #F0F1F3; }
+.remarks > div:first-child { border-top: 0; }
+.spread { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.result.blocked { background: var(--red-l); border: 1px solid #FECACA; }
+details summary { cursor: pointer; min-height: 32px; }
+.notscanned { border: 1px solid #FECACA; }
+.notscanned > div { background: var(--red-l); border-bottom-color: #FECACA; }
+.notscanned .last4 { color: var(--red); }
+.ns-badge { display: inline-block; vertical-align: middle; margin-left: 6px; font-size: 11px; font-weight: 700;
+  color: #fff; background: #DC2626; padding: 3px 7px; border-radius: 6px; letter-spacing: .3px; }

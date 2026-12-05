@@ -1,5 +1,18 @@
 # Sirphire Order Tracker – Free me live karne ke steps
 
+> **Pehle se live hai? Version 2 pe update aise karo (purana data safe rahega):**
+> 1. Supabase → **SQL Editor → New query** → naya `supabase.sql` poora paste karo → **Run**.
+> 2. GitHub repository me `app.js` aur `style.css` kholo → pencil (Edit) ya **Add file → Upload files** se nayi files daalo → **Commit changes**.
+>    (`config.js` ko mat chhedna, usme aapki Supabase key hai.)
+> 3. 1-2 minute baad phone pe app band karke dobara kholo.
+>
+> **Version 2 me kya naya hai:**
+> - Batch slip scan karne pe batch khulta hai, aur orders apne aap aage nahi jaate. Har label scan karo. Jo baaki hain, unke **aakhri 4 digit bade** dikhte hain, taaki tray me jaldi mil jayein.
+> - Jo label is stage pe ek baar scan ho gaya, wo dobara add nahi hota. Na same bande se, na doosre bande se, na naye batch me.
+> - Pending aage carry forward nahi hota. Jo label scan nahi hue, wo usi ke paas dikhte hain jiske paas se aage nahi gaye.
+> - **Remark**: har order aur batch pe agle stage ke liye remark likh sakte ho. Admin ko dashboard pe saari baatcheet dikhti hai.
+> - Har batch kitne ka bana tha, aur abhi kaunse stage pe kiske paas kitne hain, ye dashboard pe dikhta hai.
+
 Total kharcha: ₹0. Time: lagbhag 20-30 minute.
 - **Supabase** (free) = database, jahan saare scans save honge
 - **GitHub Pages** (free) = app ka link, jo team ke phone pe khulega
@@ -60,7 +73,10 @@ Total kharcha: ₹0. Time: lagbhag 20-30 minute.
 - 20-30 orders ke saath pura flow chala ke dekho. Har stage wala apne phone se scan kare.
 - **Ek-ek order mode:** label scan karo, order turant us bande ke naam ho jayega.
 - **Batch banao mode:** tray ke orders scan karo → **Batch banao** → slip print karke tray pe lagao.
-  Agla stage sirf slip ka barcode scan karega, aur saare orders ek saath uske paas aa jayenge.
+- **Batch receive:** agla stage slip scan karta hai, to batch khul jata hai. Phir tray ke labels ek-ek scan karo.
+  Jo label na mile, uske aakhri 4 digit dekh ke dhoondo, aur mil jaye to **Mil gaya, add** dabao.
+  Agar sab gin liye hain, to **Bina scan kiye saare le liye** bhi kar sakte ho.
+- **Remark:** scan ke baad ya batch ke andar agle stage ke liye status likho. Isse zubaani batane ki zarurat nahi padegi.
 - **Dashboard** pe live dekho kaunse stage pe kitne orders hain.
 - **Search** me order ID ya AWB daalke poori timeline dekho.
 - (Optional) **Admin → Import** me Shiprocket ki orders CSV daal do. Isse AWB aur order ID jud jayenge aur scan pe product ka naam dikhega.

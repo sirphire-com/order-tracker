@@ -80,7 +80,7 @@
   function doLogout(silent) {
     if (session && !silent) rpc("logout", { p_token: T() }).catch(() => {});
     session = null; store.del("session"); stopCam();
-    lastResult = null; batchList = []; store.del("batchList");
+    lastResult = null; batchList = []; store.del("batchList"); batchSession = null; batchData = null; store.del("batchSession"); mode = "single";
     location.hash = "#login"; render();
   }
 
@@ -175,8 +175,11 @@
   let mode = "single";            // single | batch
   let batchList = store.get("batchList") || [];
   let lastResult = null;
+  let batchSession = store.get("batchSession") || null; // jo batch abhi receive ho raha hai
+  let batchData = null;
 
   async function viewScan() {
+    stopCam();
     try { session.user = await rpc("me", { p_token: T() }); setSession(session); } catch (e) { return showError(e); }
     const u = session.user;
     $app.innerHTML = `
@@ -193,7 +196,7 @@
         <button id="m2" class="${mode === "batch" ? "on" : ""}">Batch banao</button>
       </div>
       <p class="muted" style="margin:8px 2px">${mode === "single"
-        ? "Order ka barcode ya batch slip scan karo. Order aapke naam ho jayega."
+        ? (batchSession ? "Batch " + esc(batchSession) + " khula hai: is batch ke labels scan karo." : "Order ka barcode ya batch slip scan karo. Order aapke naam ho jayega.")
         : "Tray ke saare orders scan karo, phir 'Batch banao' dabao aur slip print karke tray pe lagao."}</p>
       <div id="reader"><div class="cam-off"><button class="primary" id="camBtn">Camera chalu karo</button></div></div>
       <form id="mf" class="row" style="margin-top:10px">
@@ -216,6 +219,7 @@
     };
     if (store.get("camOn")) startCam();
     renderLastResult(); renderBatchBox(); loadSummary();
+    if (mode === "single" && batchSession) refreshBatch();
   }
 
   async function startCam() {
@@ -254,23 +258,85 @@
     const now = Date.now();
     if (!manual && code === lastCode && now - lastAt < 3000) return; // same barcode baar baar na pade
     lastCode = code; lastAt = now;
+    if (busy) return;
 
-    if (mode === "batch" && !code.startsWith("B-")) {
-      if (batchList.includes(code)) { beep("warn"); toast(code + " pehle se list me hai"); return; }
+    // --- Batch banao mode: label list me jodo (pehle check karo ki is stage pe pehle scan to nahi hua) ---
+    if (mode === "batch") {
+      if (code.startsWith("B-")) {
+        // Batch slip scan hui: receive mode me chale jao
+        mode = "single"; batchSession = code; store.set("batchSession", code); batchData = null;
+        lastResult = null; beep("ok"); viewScan(); return;
+      }
+      if (batchList.includes(code)) { beep("err"); toast(code + " is list me pehle se hai, dobara add nahi hua"); return; }
+      busy = true;
+      try {
+        const c = await rpc("batch_precheck", { p_token: T(), p_code: code });
+        if (c.status === "blocked") { beep("err"); lastResult = { type: "error", code, message: c.message }; renderLastResult(); return; }
+      } catch (e) { beep("err"); toast(e.message); return; }
+      finally { busy = false; }
+      lastResult = null; renderLastResult();
       batchList.unshift(code); store.set("batchList", batchList); beep("ok");
       renderBatchBox(); return;
     }
-    if (busy) return;
+
     busy = true;
     try {
-      const r = await rpc("scan", { p_token: T(), p_code: code });
+      if (code.startsWith("B-")) {
+        // Batch slip: batch kholo, orders apne aap aage nahi jaate
+        const r = await rpc("scan", { p_token: T(), p_code: code });
+        batchSession = r.code; store.set("batchSession", batchSession);
+        batchData = r; lastResult = null; beep("ok");
+        renderLastResult(); renderBatchSession(); setHint();
+        return;
+      }
+      const r = batchSession
+        ? await rpc("batch_scan", { p_token: T(), p_batch_code: batchSession, p_code: code })
+        : await rpc("scan", { p_token: T(), p_code: code });
       lastResult = r;
-      beep(r.type === "batch" ? (r.warn ? "warn" : "ok") : (r.status === "ok" ? "ok" : "warn"));
+      beep(r.status === "ok" ? "ok" : r.status === "warn" ? "warn" : "err");
     } catch (e) {
       lastResult = { type: "error", message: e.message, code };
       beep("err");
     } finally { busy = false; }
     renderLastResult(); loadSummary();
+    if (batchSession) refreshBatch();
+  }
+
+  function setHint() {
+    const p = document.querySelector("#app > p.muted");
+    if (p && mode === "single") p.textContent = batchSession
+      ? "Batch " + batchSession + " khula hai: is batch ke labels scan karo."
+      : "Order ka barcode ya batch slip scan karo. Order aapke naam ho jayega.";
+  }
+
+  // Code ke aakhri 4 digit bade dikhao, taaki tray me label jaldi mil jaye
+  function lastDigits(code) {
+    const c = String(code || "");
+    return `<span class="muted">${esc(c.slice(0, -4))}</span><span class="last4">${esc(c.slice(-4))}</span>`;
+  }
+
+  function remarksHtml(list) {
+    if (!list || !list.length) return "";
+    return `<div class="remarks">${list.map((r) => `<div>
+        <div><b>${esc(r.person || "")}</b> <span class="muted">${esc(r.stage || "")} · ${esc(fmtTime(r.created_at))}${r.batch ? " · " + esc(r.batch) : ""}</span></div>
+        <div>${esc(r.text)}</div></div>`).join("")}</div>`;
+  }
+  function remarkForm(code, placeholder) {
+    return `<form class="row remark-form" data-code="${esc(code)}" style="margin-top:8px">
+        <label style="position:absolute;left:-9999px" for="rm-${esc(code)}">Remark</label>
+        <input id="rm-${esc(code)}" class="grow" maxlength="500" placeholder="${esc(placeholder || "Agle stage ke liye remark likho…")}">
+        <button class="primary">Bhejo</button></form>`;
+  }
+  function bindRemarkForms(root, after) {
+    root.querySelectorAll(".remark-form").forEach((f) => f.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const inp = f.querySelector("input"); const text = inp.value.trim(); if (!text) return;
+      try {
+        await rpc("add_remark", { p_token: T(), p_code: f.dataset.code, p_text: text });
+        toast("Remark bhej diya"); inp.value = "";
+        if (after) after(text);
+      } catch (e) { toast(e.message); }
+    });
   }
 
   function renderLastResult() {
@@ -281,70 +347,123 @@
       box.innerHTML = `<div class="result err"><div class="t">${esc(r.code)}</div><div>${esc(r.message)}</div></div>`;
       return;
     }
-    if (r.type === "batch") {
-      const rows = (r.results || []).map((x) => `<div>
-          <div class="grow"><b>${esc(x.order_no)}</b><div class="muted">${esc(x.details || "")} ${x.status !== "ok" ? "· " + esc(x.message) : ""}</div></div>
-          <button class="link danger" data-rm="${esc(x.order_no)}">Batch se hatao</button></div>`).join("");
-      box.innerHTML = `<div class="result ${r.warn ? "warn" : "ok"}">
-          <div class="t">Batch ${esc(r.code)}: ${r.count} orders aapke paas</div>
-          <div class="muted">${r.ok} theek · ${r.warn} warning · ${r.already} pehle se</div></div>
-        <h2>Is batch ke orders (jo tray me nahi hai use hatao)</h2><div class="list">${rows || "<div>Khali batch</div>"}</div>
-        <div class="row" style="margin-top:8px"><button id="undo" class="grow">Undo (galti se scan)</button></div>`;
-      box.querySelectorAll("[data-rm]").forEach((b) => b.onclick = async () => {
-        try {
-          await rpc("batch_remove", { p_token: T(), p_batch_code: r.code, p_order_code: b.dataset.rm });
-          toast(b.dataset.rm + " batch se hata diya"); b.closest("div").remove();
-        } catch (e) { toast(e.message); }
-      });
-    } else {
-      const title = r.status === "ok" ? "Order aapke paas aa gaya" : r.status === "already" ? "Pehle se aapke paas" : "Dhyan do";
-      box.innerHTML = `<div class="result ${r.status}">
-          <div class="row between"><div class="t">${esc(r.order_no)}</div><span class="muted">${esc(title)}</span></div>
-          ${r.details ? `<div>${esc(r.details)}</div>` : ""}
-          ${r.status !== "ok" ? `<div style="margin-top:4px">${esc(r.message)}</div>` : ""}
-          <div class="muted" style="margin-top:6px">${r.prev_stage ? `Pichla: ${esc(r.prev_stage)} (${esc(r.prev_user || "")}) · ${esc(fmtTime(r.prev_time))}` : "Pehli baar scan hua"}</div>
-          <div class="flags">
-            ${["Stock nahi hai", "Galat model", "Print kharab", "Glass nahi hai"].map((f) => `<button data-flag="${esc(f)}">${esc(f)}</button>`).join("")}
-            <button data-flag="__note">Note likho</button>
-          </div></div>
-        <div class="row" style="margin-top:8px"><button id="undo" class="grow">Undo (galti se scan)</button></div>`;
-      box.querySelectorAll("[data-flag]").forEach((b) => b.onclick = async () => {
-        let reason = b.dataset.flag;
-        if (reason === "__note") { reason = window.prompt("Problem likho:"); if (!reason) return; }
-        try { await rpc("flag_order", { p_token: T(), p_code: r.order_no, p_reason: reason }); toast("Flag lag gaya: " + reason); b.disabled = true; }
-        catch (e) { toast(e.message); }
-      });
-    }
+    const cls = r.status === "blocked" ? "err" : r.status;
+    const title = r.status === "ok" ? "Order aapke paas aa gaya" : r.status === "warn" ? "Aa gaya, par dhyan do"
+      : r.status === "already" ? "Pehle se scan hai" : "Add nahi hua";
+    const moved = r.status === "ok" || r.status === "warn";
+    box.innerHTML = `<div class="result ${cls}">
+        <div class="row between"><div class="t">${esc(r.order_no)}</div><span class="muted">${esc(title)}</span></div>
+        ${r.details ? `<div>${esc(r.details)}</div>` : ""}
+        ${r.status !== "ok" ? `<div style="margin-top:4px">${esc(r.message)}</div>` : ""}
+        ${moved ? `<div class="muted" style="margin-top:6px">${r.prev_stage ? `Pichla: ${esc(r.prev_stage)} (${esc(r.prev_user || "")}) · ${esc(fmtTime(r.prev_time))}` : "Pehli baar scan hua"}</div>` : ""}
+        ${(r.remarks || []).length ? `<div style="margin-top:10px;font-weight:600">Remarks</div>${remarksHtml(r.remarks)}` : ""}
+        ${moved ? `<div class="flags">
+          ${["Stock nahi hai", "Galat model", "Print kharab", "Glass nahi hai"].map((f) => `<button data-flag="${esc(f)}">${esc(f)}</button>`).join("")}
+        </div>` : ""}
+        ${remarkForm(r.order_no)}
+      </div>
+      ${moved ? `<div class="row" style="margin-top:8px"><button id="undo" class="grow">Undo (galti se scan)</button></div>` : ""}`;
+    box.querySelectorAll("[data-flag]").forEach((b) => b.onclick = async () => {
+      const reason = b.dataset.flag;
+      try { await rpc("flag_order", { p_token: T(), p_code: r.order_no, p_reason: reason }); toast("Flag lag gaya: " + reason); b.disabled = true; }
+      catch (e) { toast(e.message); }
+    });
+    bindRemarkForms(box, (text) => {
+      r.remarks = [{ text, person: session.user.name, stage: session.user.stage_name, created_at: new Date().toISOString() }].concat(r.remarks || []);
+      renderLastResult();
+    });
     const u = document.getElementById("undo");
     if (u) u.onclick = async () => {
-      try { const x = await rpc("undo_last", { p_token: T() }); toast(x.undone + " scan wapas liya"); lastResult = null; renderLastResult(); loadSummary(); }
-      catch (e) { toast(e.message); }
+      try {
+        const x = await rpc("undo_last", { p_token: T() });
+        toast(x.undone + " scan wapas liya"); lastResult = null; renderLastResult(); loadSummary();
+        if (batchSession) refreshBatch();
+      } catch (e) { toast(e.message); }
     };
   }
 
+  // ---------- batch receive ----------
+  async function refreshBatch() {
+    if (!batchSession) return;
+    try { batchData = await rpc("batch_open", { p_token: T(), p_code: batchSession }); }
+    catch (e) { toast(e.message); batchSession = null; batchData = null; store.del("batchSession"); }
+    renderBatchSession();
+  }
+  function closeBatch() {
+    batchSession = null; batchData = null; store.del("batchSession");
+    lastResult = null; renderLastResult(); renderBatchSession(); setHint();
+  }
+
+  function renderBatchSession() {
+    const box = document.getElementById("batchBox"); if (!box || mode !== "single") return;
+    const d = batchData;
+    if (!batchSession || !d) { box.innerHTML = ""; return; }
+    const pend = d.pending || [], recv = d.received || [], behind = d.behind || [];
+    box.innerHTML = `
+      <div class="card" style="margin-top:12px;border:2px solid #2563EB">
+        <div class="row between"><div><div class="muted">Batch khula hai</div><h1>${esc(d.code)}</h1></div>
+          <button id="bsClose">Batch band karo</button></div>
+        <div class="muted" style="margin-top:4px"><b style="color:#111827">${d.total} ka batch</b> banaya tha · ${esc(d.created_by || "")}${d.created_stage ? " (" + esc(d.created_stage) + ")" : ""} · ${esc(fmtTime(d.created_at))}</div>
+        <div class="grid3" style="margin-top:12px">
+          <div class="card stat" style="background:#ECFDF5"><b style="color:#047857">${recv.length}</b><span>Mere paas aaye</span></div>
+          <div class="card stat" style="background:#FFFBEB"><b style="color:#B45309">${pend.length}</b><span>Mere liye baaki</span></div>
+          <div class="card stat" style="background:#F3F4F6"><b>${d.ahead}</b><span>Aage ja chuke</span></div>
+        </div>
+        ${behind.length ? `<div class="alert amber">
+            <b>${behind.reduce((a, x) => a + x.n, 0)} label pichhe ruke hain</b> – ye aapke pending me nahi gine gaye:
+            ${behind.map((x) => `<div style="margin-top:4px">${esc(x.person || x.stage)} (${esc(x.stage)}) ke paas ${x.n}: ${(x.orders || []).map(esc).join(", ")}</div>`).join("")}
+          </div>` : ""}
+        ${pend.length ? `
+          <p class="muted" style="margin:12px 0 6px">${esc(d.prev_stage || "Pichhla stage")} se aane wale labels. Ek-ek scan karo – jo label na mile, uske <b>aakhri 4 digit</b> dekh ke tray me dhoondo.</p>
+          <div style="margin:4px 0 6px;font-weight:700;color:#B91C1C">${pend.length} label NOT SCANNED</div>
+          <div class="list notscanned" style="max-height:340px;overflow:auto">${pend.map((x) => `<div>
+              <div class="grow"><div>${lastDigits(x.order_no)} <span class="ns-badge">NOT SCANNED</span></div>
+                <div class="muted">${x.awb && x.awb !== x.order_no ? "AWB …" + esc(String(x.awb).slice(-4)) + " · " : ""}${esc(x.details || "")} · ${esc(x.person || "")}</div></div>
+              <button data-add="${esc(x.order_no)}">Mil gaya, add</button></div>`).join("")}</div>
+          <div style="height:10px"></div>
+          <button class="big" id="bsAll">Bina scan kiye saare ${pend.length} le liye</button>`
+        : `<div class="result ok"><div class="t">${recv.length ? "Is batch ka aapke liye kuch baaki nahi hai" : "Is batch ka koi label abhi aapke liye nahi aaya"}</div></div>`}
+        ${recv.length ? `<details style="margin-top:10px"><summary class="muted">Mere paas aaye (${recv.length}) dekho</summary>
+            <div class="list" style="margin-top:6px;border:1px solid #F0F1F3">${recv.map((x) => `<div><span class="grow">${esc(x.order_no)}</span><span class="muted">${esc(x.person || "")}</span></div>`).join("")}</div></details>` : ""}
+        <div style="margin-top:14px;font-weight:600">Batch ke remarks</div>
+        ${remarksHtml(d.remarks) || `<div class="muted">Abhi koi remark nahi</div>`}
+        ${remarkForm(d.code, "Agle stage ke liye is batch ka status likho…")}
+      </div>`;
+    document.getElementById("bsClose").onclick = closeBatch;
+    box.querySelectorAll("[data-add]").forEach((b) => b.onclick = () => handleCode(b.dataset.add, true));
+    const all = document.getElementById("bsAll");
+    if (all) all.onclick = async () => {
+      if (!confirm(`Bina scan kiye ${pend.length} label apne naam karne hain? Sirf tab karo jab tray me sab gin liye ho.`)) return;
+      try { const x = await rpc("batch_receive_all", { p_token: T(), p_batch_code: d.code }); toast(x.received + " label aapke paas aa gaye"); beep("ok"); refreshBatch(); loadSummary(); }
+      catch (e) { toast(e.message); }
+    };
+    bindRemarkForms(box, () => refreshBatch());
+  }
+
+  // ---------- batch banao ----------
   function renderBatchBox() {
     const box = document.getElementById("batchBox"); if (!box) return;
-    if (mode !== "batch") { box.innerHTML = ""; return; }
+    if (mode !== "batch") { if (!batchSession) box.innerHTML = ""; return; }
     box.innerHTML = `
       <div class="card" style="margin-top:12px">
-        <div class="row between"><b>${batchList.length} orders scan hue</b>
+        <div class="row between"><b>${batchList.length} label scan hue</b>
           ${batchList.length ? `<button class="link danger" id="bclear">Sab hatao</button>` : ""}</div>
         <div class="list" style="margin-top:8px;max-height:260px;overflow:auto;border:1px solid #F0F1F3">
-          ${batchList.map((c) => `<div><span class="grow">${esc(c)}</span><button class="link danger" data-x="${esc(c)}" aria-label="Hatao ${esc(c)}">✕</button></div>`).join("") || `<div class="muted">Abhi koi order nahi</div>`}
+          ${batchList.map((c) => `<div><span class="grow">${esc(c)}</span><button class="link danger" data-x="${esc(c)}" aria-label="Hatao ${esc(c)}">✕</button></div>`).join("") || `<div class="muted">Abhi koi label nahi</div>`}
         </div>
         <div style="height:10px"></div>
-        <button class="primary big" id="bmake" ${batchList.length ? "" : "disabled"}>Batch banao (${batchList.length})</button>
+        <button class="primary big" id="bmake" ${batchList.length ? "" : "disabled"}>${batchList.length} ka batch banao</button>
       </div>`;
     box.querySelectorAll("[data-x]").forEach((b) => b.onclick = () => {
       batchList = batchList.filter((c) => c !== b.dataset.x); store.set("batchList", batchList); renderBatchBox();
     });
     const clr = document.getElementById("bclear");
-    if (clr) clr.onclick = () => { if (confirm("Saare orders list se hata dein?")) { batchList = []; store.set("batchList", batchList); renderBatchBox(); } };
+    if (clr) clr.onclick = () => { if (confirm("Saare label list se hata dein?")) { batchList = []; store.set("batchList", batchList); renderBatchBox(); } };
     document.getElementById("bmake").onclick = async () => {
       try {
         const r = await rpc("create_batch", { p_token: T(), p_codes: batchList });
         batchList = []; store.set("batchList", batchList); renderBatchBox(); loadSummary();
-        showSlip(r.code, r.count);
+        showSlip(r.code, r.count, r.skipped || []);
       } catch (e) { toast(e.message); }
     };
   }
@@ -354,12 +473,15 @@
     try { window.JsBarcode(svg, code, { format: "CODE128", height: 70, width: 2.4, fontSize: 18, margin: 8 }); } catch (e) {}
     return svg.outerHTML;
   }
-  function showSlip(code, count) {
+  function showSlip(code, count, skipped) {
     const u = session.user;
     const html = `<div class="slip"><div style="font-size:22px;font-weight:700">${esc(code)}</div>
-      ${slipSvg(code)}<div>${count} orders · ${esc(u.name)} · ${esc(fmtTime(new Date()))}</div></div>`;
-    $modal.innerHTML = `<div class="sheet"><h1>Batch ban gaya</h1>
-      <p class="muted">Ye slip print karke tray pe lagao. Agla stage sirf ye barcode scan karega.</p>${html}
+      ${slipSvg(code)}<div style="font-size:20px;font-weight:700">${count} ka batch</div>
+      <div>${esc(u.name)} · ${esc(u.stage_name || "")} · ${esc(fmtTime(new Date()))}</div></div>`;
+    $modal.innerHTML = `<div class="sheet"><h1>${count} ka batch ban gaya</h1>
+      <p class="muted">Ye slip print karke tray pe lagao. Agla stage ye slip scan karke batch kholega aur labels scan karega.</p>
+      ${skipped.length ? `<div class="alert amber"><b>${skipped.length} label add nahi hue:</b>${skipped.map((s) => `<div>${esc(s.order_no)} – ${esc(s.message)}</div>`).join("")}</div>` : ""}
+      ${html}
       <div class="grid2" style="margin-top:14px"><button id="pclose">Band karo</button><button class="primary" id="pprint">Print slip</button></div></div>`;
     $modal.hidden = false;
     document.getElementById("pclose").onclick = () => { $modal.hidden = true; };
@@ -409,7 +531,15 @@
             <span style="color:#B91C1C;font-size:13px">${esc(ago(x.stage_since))}</span></div>`).join("")}</div>` : ""}
         ${d.flags.length ? `<h2>Problems (flags)</h2><div class="list">${d.flags.map((f) => `<div>
             <div class="grow"><b>${esc(f.order_no)}</b> · ${esc(f.reason)}<div class="muted">${esc(f.person || "")} · ${esc(fmtTime(f.created_at))}</div></div>
-            <button class="link" data-res="${f.id}">Solve</button></div>`).join("")}</div>` : ""}`;
+            <button class="link" data-res="${f.id}">Solve</button></div>`).join("")}</div>` : ""}
+        ${(d.batches || []).length ? `<h2>Batches (pichhle 3 din) – kitne ka bana, abhi kahan hai</h2>
+          <div class="list">${d.batches.map((b) => `<div style="display:block">
+            <div class="row between"><b>${esc(b.code)}</b><span class="muted">${esc(fmtTime(b.created_at))}</span></div>
+            <div class="muted"><b style="color:#111827">${b.total} ka batch</b> · ${esc(b.created_by || "")}${b.created_stage ? " (" + esc(b.created_stage) + ")" : ""}</div>
+            <div class="spread">${(b.spread || []).map((s) => `<span class="chip gray">${esc(s.stage)}${s.person ? " – " + esc(s.person) : ""}: <b style="color:#111827">${s.n}</b></span>`).join("")}</div>
+          </div>`).join("")}</div>` : ""}
+        <h2>Team ke remarks (baatcheet)</h2>
+        <div class="card">${remarksHtml((d.remarks || []).map((r) => Object.assign({}, r, { batch: r.target }))) || `<div class="muted">Abhi koi remark nahi</div>`}</div>`;
       document.getElementById("rf").onclick = load;
       $app.querySelectorAll("[data-res]").forEach((b) => b.onclick = async () => {
         try { await rpc("resolve_flag", { p_token: T(), p_flag_id: Number(b.dataset.res) }); load(); } catch (e) { toast(e.message); }
@@ -449,9 +579,13 @@
               <div><div class="dot ${i === ev.length - 1 && !o.done ? "now" : ""}"></div>${i < ev.length - 1 ? '<div class="bar"></div>' : ""}</div>
               <div class="item"><b>${esc(e.stage)} – ${esc(e.person)}</b>
                 <div class="muted">${esc(fmtTime(e.created_at))}${e.batch ? " · " + esc(e.batch) : ""}</div></div></div>`).join("") || `<div class="muted">Abhi tak koi scan nahi</div>`}</div>
+          ${(o.batches || []).length ? `<p class="muted">Batch: ${o.batches.map(esc).join(", ")}</p>` : ""}
+          <h2>Remarks</h2>
+          <div class="card">${remarksHtml(o.remarks) || `<div class="muted">Koi remark nahi</div>`}${remarkForm(o.order_no || o.awb, "Is order pe remark likho…")}</div>
           ${(o.flags || []).length ? `<h2>Flags</h2><div class="list">${o.flags.map((f) => `<div><div class="grow">${esc(f.reason)}
             <div class="muted">${esc(f.person || "")} · ${esc(fmtTime(f.created_at))}</div></div>
             <span class="muted">${f.resolved ? "Solved" : "Open"}</span></div>`).join("")}</div>` : ""}`;
+        bindRemarkForms(box, () => go());
       } catch (e) { box.innerHTML = `<div class="result err">${esc(e.message)}</div>`; }
     };
     document.getElementById("sf").onsubmit = (ev) => { ev.preventDefault(); go(); };
