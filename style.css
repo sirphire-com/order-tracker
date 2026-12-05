@@ -99,3 +99,18 @@ details summary { cursor: pointer; min-height: 32px; }
 .notscanned .last4 { color: var(--red); }
 .ns-badge { display: inline-block; vertical-align: middle; margin-left: 6px; font-size: 11px; font-weight: 700;
   color: #fff; background: #DC2626; padding: 3px 7px; border-radius: 6px; letter-spacing: .3px; }
+.nsbox { margin-top: 12px; }
+.nsbox > summary { list-style: none; display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 0 12px;
+  background: var(--red-l); border: 1px solid #FECACA; border-radius: 12px; color: var(--red); font-weight: 700; }
+.nsbox > summary::-webkit-details-marker { display: none; }
+.ns-dot { width: 10px; height: 10px; border-radius: 5px; background: #DC2626; flex: none; }
+details.alert > summary { list-style: none; }
+.prio-badge { display: inline-block; vertical-align: middle; margin-left: 4px; font-size: 11px; font-weight: 700;
+  color: #fff; background: #7C3AED; padding: 3px 7px; border-radius: 6px; }
+.notscanned > div.prio-row { background: #F5F3FF; }
+.prio-banner { background: #7C3AED; color: #fff; font-weight: 700; padding: 8px 12px; border-radius: 10px; margin-bottom: 10px; }
+.prio-box { background: #F5F3FF; border: 2px solid #7C3AED; border-radius: 14px; padding: 12px 14px; margin-top: 12px; }
+.prio-box > .row b { color: #5B21B6; }
+.prio-item { padding: 8px 0; border-top: 1px solid #DDD6FE; }
+.prio-box .prio-item:first-of-type { border-top: 0; }
+#modal .sheet select, #modal .sheet input { min-width: 140px; }

@@ -1,6 +1,11 @@
 # Sirphire Order Tracker – Free me live karne ke steps
 
-> **Pehle se live hai? Version 2 pe update aise karo (purana data safe rahega):**
+> **Version 3 me kya naya hai:**
+> - **500+ orders wale batch:** NOT SCANNED list ab dropdown hai (khol/band kar sakte ho). Aakhri digits likh ke label dhoondo. Ek baar me 50 rows dikhti hain, taaki phone hang na ho.
+> - **Admin/Supervisor control:** kisi bhi order ya batch ke ruke hue orders ko kisi bhi stage pe bhejo (aage ya pichhe), ya cancel/clear karo. Ye Dashboard → Batch → **Manage** se, ya Search → **Admin control** se hota hai. Har badlaav remark me record hota hai.
+> - **PRIORITY:** Dashboard ya Search se kisi order pe priority lagao. Ye scan screen pe purple box me dikhta hai ("Aapke stage pe" / "Aapke paas aane wala"), aur batch list me sabse upar aata hai.
+>
+> **Pehle se live hai? Naye version pe update aise karo (purana data safe rahega):**
 > 1. Supabase → **SQL Editor → New query** → naya `supabase.sql` poora paste karo → **Run**.
 > 2. GitHub repository me `app.js` aur `style.css` kholo → pencil (Edit) ya **Add file → Upload files** se nayi files daalo → **Commit changes**.
 >    (`config.js` ko mat chhedna, usme aapki Supabase key hai.)

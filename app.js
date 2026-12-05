@@ -204,6 +204,7 @@
         <input id="mcode" placeholder="Ya order ID / AWB type karo" autocomplete="off" class="grow">
         <button class="primary">${mode === "single" ? "Le liya" : "Add"}</button>
       </form>
+      <div id="prio"></div>
       <div id="res"></div>
       <div id="batchBox"></div>
       <div id="sum"></div>`;
@@ -352,6 +353,7 @@
       : r.status === "already" ? "Pehle se scan hai" : "Add nahi hua";
     const moved = r.status === "ok" || r.status === "warn";
     box.innerHTML = `<div class="result ${cls}">
+        ${r.priority ? `<div class="prio-banner">PRIORITY${r.priority_note ? " – " + esc(r.priority_note) : ""} – ise pehle karo</div>` : ""}
         <div class="row between"><div class="t">${esc(r.order_no)}</div><span class="muted">${esc(title)}</span></div>
         ${r.details ? `<div>${esc(r.details)}</div>` : ""}
         ${r.status !== "ok" ? `<div style="margin-top:4px">${esc(r.message)}</div>` : ""}
@@ -394,11 +396,35 @@
     lastResult = null; renderLastResult(); renderBatchSession(); setHint();
   }
 
+  // ---- 500+ labels wale batch ke liye: dropdown + last digits search + limited rows ----
+  const SHOW_ROWS = 50;
+  let pendOpen = true, pendQ = "";
+  const isBoss = () => session && ["admin", "supervisor"].includes(session.user.role);
+  function filterList(list, q) {
+    q = String(q || "").trim().toUpperCase();
+    if (!q) return list;
+    return list.filter((x) => String(x.order_no || "").toUpperCase().includes(q) || String(x.awb || "").toUpperCase().includes(q));
+  }
+  const prioBadge = (x) => (x.priority ? ` <span class="prio-badge">PRIORITY</span>` : "");
+  function pendRowsHtml(pend) {
+    const f = filterList(pend, pendQ), shown = f.slice(0, SHOW_ROWS);
+    return (shown.map((x) => `<div class="${x.priority ? "prio-row" : ""}">
+        <div class="grow"><div>${lastDigits(x.order_no)} <span class="ns-badge">NOT SCANNED</span>${prioBadge(x)}</div>
+          <div class="muted">${x.awb && x.awb !== x.order_no ? "AWB …" + esc(String(x.awb).slice(-4)) + " · " : ""}${esc(x.details || "")} · ${esc(x.person || "")}</div></div>
+        <button data-add="${esc(x.order_no)}">Mil gaya, add</button></div>`).join("")
+      || `<div class="muted" style="background:#fff">"${esc(pendQ)}" se koi label nahi mila</div>`)
+      + (f.length > SHOW_ROWS ? `<div class="muted" style="background:#fff">+ ${f.length - SHOW_ROWS} aur label. Upar aakhri digits likh ke dhoondo.</div>` : "");
+  }
+  function bindAddButtons(root) {
+    root.querySelectorAll("[data-add]").forEach((b) => b.onclick = () => handleCode(b.dataset.add, true));
+  }
+
   function renderBatchSession() {
     const box = document.getElementById("batchBox"); if (!box || mode !== "single") return;
     const d = batchData;
     if (!batchSession || !d) { box.innerHTML = ""; return; }
     const pend = d.pending || [], recv = d.received || [], behind = d.behind || [];
+    const behindN = behind.reduce((a, x) => a + x.n, 0);
     box.innerHTML = `
       <div class="card" style="margin-top:12px;border:2px solid #2563EB">
         <div class="row between"><div><div class="muted">Batch khula hai</div><h1>${esc(d.code)}</h1></div>
@@ -406,37 +432,53 @@
         <div class="muted" style="margin-top:4px"><b style="color:#111827">${d.total} ka batch</b> banaya tha · ${esc(d.created_by || "")}${d.created_stage ? " (" + esc(d.created_stage) + ")" : ""} · ${esc(fmtTime(d.created_at))}</div>
         <div class="grid3" style="margin-top:12px">
           <div class="card stat" style="background:#ECFDF5"><b style="color:#047857">${recv.length}</b><span>Mere paas aaye</span></div>
-          <div class="card stat" style="background:#FFFBEB"><b style="color:#B45309">${pend.length}</b><span>Mere liye baaki</span></div>
+          <div class="card stat" style="background:#FEF2F2"><b style="color:#B91C1C">${pend.length}</b><span>Not scanned</span></div>
           <div class="card stat" style="background:#F3F4F6"><b>${d.ahead}</b><span>Aage ja chuke</span></div>
         </div>
-        ${behind.length ? `<div class="alert amber">
-            <b>${behind.reduce((a, x) => a + x.n, 0)} label pichhe ruke hain</b> – ye aapke pending me nahi gine gaye:
-            ${behind.map((x) => `<div style="margin-top:4px">${esc(x.person || x.stage)} (${esc(x.stage)}) ke paas ${x.n}: ${(x.orders || []).map(esc).join(", ")}</div>`).join("")}
-          </div>` : ""}
+        ${behindN ? `<details class="alert amber">
+            <summary><b>${behindN} label pichhe ruke hain</b> – aapke pending me nahi gine gaye (dekho)</summary>
+            ${behind.map((x) => `<div style="margin-top:6px"><b>${esc(x.person || x.stage)}</b> (${esc(x.stage)}) ke paas ${x.n}:
+              <div class="muted">${(x.orders || []).slice(0, 100).map(esc).join(", ")}${x.n > 100 ? " … +" + (x.n - 100) + " aur" : ""}</div></div>`).join("")}
+          </details>` : ""}
         ${pend.length ? `
-          <p class="muted" style="margin:12px 0 6px">${esc(d.prev_stage || "Pichhla stage")} se aane wale labels. Ek-ek scan karo – jo label na mile, uske <b>aakhri 4 digit</b> dekh ke tray me dhoondo.</p>
-          <div style="margin:4px 0 6px;font-weight:700;color:#B91C1C">${pend.length} label NOT SCANNED</div>
-          <div class="list notscanned" style="max-height:340px;overflow:auto">${pend.map((x) => `<div>
-              <div class="grow"><div>${lastDigits(x.order_no)} <span class="ns-badge">NOT SCANNED</span></div>
-                <div class="muted">${x.awb && x.awb !== x.order_no ? "AWB …" + esc(String(x.awb).slice(-4)) + " · " : ""}${esc(x.details || "")} · ${esc(x.person || "")}</div></div>
-              <button data-add="${esc(x.order_no)}">Mil gaya, add</button></div>`).join("")}</div>
+          <details class="nsbox" id="nsbox" ${pendOpen ? "open" : ""}>
+            <summary><span class="ns-dot"></span>${pend.length} label NOT SCANNED <span class="muted">(${pendOpen ? "band karo" : "kholo"})</span></summary>
+            <p class="muted" style="margin:8px 0 6px">${esc(d.prev_stage || "Pichhla stage")} se aane wale labels. Jo label na mile, uske <b>aakhri 4 digit</b> yahan likho aur tray me dhoondo.</p>
+            <label for="pendQ" style="position:absolute;left:-9999px">Label dhoondo</label>
+            <input id="pendQ" inputmode="search" placeholder="Aakhri digits se dhoondo, jaise 4821" value="${esc(pendQ)}" autocomplete="off">
+            <div class="list notscanned" id="pendList" style="margin-top:8px;max-height:380px;overflow:auto">${pendRowsHtml(pend)}</div>
+          </details>
           <div style="height:10px"></div>
           <button class="big" id="bsAll">Bina scan kiye saare ${pend.length} le liye</button>`
         : `<div class="result ok"><div class="t">${recv.length ? "Is batch ka aapke liye kuch baaki nahi hai" : "Is batch ka koi label abhi aapke liye nahi aaya"}</div></div>`}
         ${recv.length ? `<details style="margin-top:10px"><summary class="muted">Mere paas aaye (${recv.length}) dekho</summary>
-            <div class="list" style="margin-top:6px;border:1px solid #F0F1F3">${recv.map((x) => `<div><span class="grow">${esc(x.order_no)}</span><span class="muted">${esc(x.person || "")}</span></div>`).join("")}</div></details>` : ""}
+            <div class="list" style="margin-top:6px;border:1px solid #F0F1F3;max-height:300px;overflow:auto">${recv.slice(0, 100).map((x) => `<div><span class="grow">${esc(x.order_no)}${prioBadge(x)}</span><span class="muted">${esc(x.person || "")}</span></div>`).join("")}
+            ${recv.length > 100 ? `<div class="muted">+ ${recv.length - 100} aur</div>` : ""}</div></details>` : ""}
+        ${isBoss() ? `<button id="bsManage" style="margin-top:10px;width:100%">Admin control: is batch ke orders manage karo</button>` : ""}
         <div style="margin-top:14px;font-weight:600">Batch ke remarks</div>
         ${remarksHtml(d.remarks) || `<div class="muted">Abhi koi remark nahi</div>`}
         ${remarkForm(d.code, "Agle stage ke liye is batch ka status likho…")}
       </div>`;
-    document.getElementById("bsClose").onclick = closeBatch;
-    box.querySelectorAll("[data-add]").forEach((b) => b.onclick = () => handleCode(b.dataset.add, true));
+    document.getElementById("bsClose").onclick = () => { pendQ = ""; closeBatch(); };
+    bindAddButtons(box);
+    const ns = document.getElementById("nsbox");
+    if (ns) ns.addEventListener("toggle", () => {
+      pendOpen = ns.open;
+      const hint = ns.querySelector("summary .muted"); if (hint) hint.textContent = "(" + (pendOpen ? "band karo" : "kholo") + ")";
+    });
+    const pq = document.getElementById("pendQ");
+    if (pq) pq.oninput = () => {
+      pendQ = pq.value;
+      const pl = document.getElementById("pendList"); pl.innerHTML = pendRowsHtml(pend); bindAddButtons(pl);
+    };
     const all = document.getElementById("bsAll");
     if (all) all.onclick = async () => {
       if (!confirm(`Bina scan kiye ${pend.length} label apne naam karne hain? Sirf tab karo jab tray me sab gin liye ho.`)) return;
       try { const x = await rpc("batch_receive_all", { p_token: T(), p_batch_code: d.code }); toast(x.received + " label aapke paas aa gaye"); beep("ok"); refreshBatch(); loadSummary(); }
       catch (e) { toast(e.message); }
     };
+    const mg = document.getElementById("bsManage");
+    if (mg) mg.onclick = () => openBatchManage(d.code, () => refreshBatch());
     bindRemarkForms(box, () => refreshBatch());
   }
 
@@ -444,13 +486,17 @@
   function renderBatchBox() {
     const box = document.getElementById("batchBox"); if (!box) return;
     if (mode !== "batch") { if (!batchSession) box.innerHTML = ""; return; }
+    const shown = batchList.slice(0, 30);
     box.innerHTML = `
       <div class="card" style="margin-top:12px">
-        <div class="row between"><b>${batchList.length} label scan hue</b>
-          ${batchList.length ? `<button class="link danger" id="bclear">Sab hatao</button>` : ""}</div>
-        <div class="list" style="margin-top:8px;max-height:260px;overflow:auto;border:1px solid #F0F1F3">
-          ${batchList.map((c) => `<div><span class="grow">${esc(c)}</span><button class="link danger" data-x="${esc(c)}" aria-label="Hatao ${esc(c)}">✕</button></div>`).join("") || `<div class="muted">Abhi koi label nahi</div>`}
-        </div>
+        <details ${batchList.length <= 30 ? "open" : ""}>
+          <summary class="row between" style="display:flex"><b>${batchList.length} label scan hue</b><span class="muted">list dekho</span></summary>
+          <div class="list" style="margin-top:8px;max-height:300px;overflow:auto;border:1px solid #F0F1F3">
+            ${shown.map((c) => `<div><span class="grow">${esc(c)}</span><button class="link danger" data-x="${esc(c)}" aria-label="Hatao ${esc(c)}">✕</button></div>`).join("") || `<div class="muted">Abhi koi label nahi</div>`}
+            ${batchList.length > 30 ? `<div class="muted">+ ${batchList.length - 30} purane label bhi list me hain</div>` : ""}
+          </div>
+          ${batchList.length ? `<button class="link danger" id="bclear" style="margin-top:6px">Sab hatao</button>` : ""}
+        </details>
         <div style="height:10px"></div>
         <button class="primary big" id="bmake" ${batchList.length ? "" : "disabled"}>${batchList.length} ka batch banao</button>
       </div>`;
@@ -490,8 +536,17 @@
 
   async function loadSummary() {
     const box = document.getElementById("sum"); if (!box) return;
+    const pbox = document.getElementById("prio");
     try {
       const s = await rpc("my_summary", { p_token: T() });
+      const pr = s.priority || [];
+      if (pbox) pbox.innerHTML = pr.length ? `<div class="prio-box">
+          <div class="row between"><b>PRIORITY orders (${pr.length}) – inhe pehle karo</b></div>
+          ${pr.slice(0, 10).map((x) => `<div class="prio-item">
+            <div>${lastDigits(x.order_no)}</div>
+            <div class="muted">${x.here ? "<b style='color:#B91C1C'>Aapke stage pe</b>" : "Aapke paas aane wala · " + esc(x.stage || "Scan nahi hua") + (x.person ? " – " + esc(x.person) : "")}${x.priority_note ? " · " + esc(x.priority_note) : ""}</div>
+          </div>`).join("")}
+          ${pr.length > 10 ? `<div class="muted">+ ${pr.length - 10} aur</div>` : ""}</div>` : "";
       box.innerHTML = `
         <div class="grid2" style="margin-top:14px">
           <div class="card stat"><b>${s.taken_today}</b><span>Aaj liye</span></div>
@@ -504,6 +559,72 @@
     } catch (e) { box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
   }
 
+  // ---------- admin / supervisor control ----------
+  // Default: jis stage pe abhi hai uske baad wala stage
+  function nextStageId(stages, curName) {
+    const i = stages.findIndex((s) => s.name === curName);
+    const n = stages[i + 1] || stages[i] || stages[0];
+    return n ? n.id : null;
+  }
+  function stageOptions(stages, sel) {
+    return stages.map((s) => `<option value="${s.id}" ${s.id === sel ? "selected" : ""}>${esc(s.name)} pe bhejo</option>`).join("")
+      + `<option value="cancel">Cancel / clear karo (flow se hatao)</option>`;
+  }
+  async function doAdminMove(codes, stageVal, note, batchCode) {
+    const isCancel = stageVal === "cancel";
+    const what = codes.length === 1 ? codes[0] : codes.length + " orders";
+    if (!confirm(isCancel ? `${what} ko cancel/clear karna hai? Ye flow se hat jayenge.` : `${what} ko chuni hui stage pe bhejna hai?`)) return false;
+    const r = await rpc("admin_move", { p_token: T(), p_codes: codes, p_stage_id: isCancel ? null : Number(stageVal),
+      p_note: note || null, p_batch_code: batchCode || null });
+    toast(r.moved + " order update hue" + ((r.missing || []).length ? " · nahi mile: " + r.missing.join(", ") : ""));
+    return true;
+  }
+  function closeModal() { $modal.hidden = true; $modal.innerHTML = ""; }
+
+  async function openBatchManage(code, after) {
+    let v;
+    try { v = await rpc("batch_admin_view", { p_token: T(), p_code: code }); } catch (e) { return toast(e.message); }
+    const opts = stageOptions(v.all_stages || []);
+    $modal.innerHTML = `<div class="sheet">
+      <div class="row between"><h1>${esc(v.code)}</h1><button id="mclose">Band karo</button></div>
+      <p class="muted"><b style="color:#111827">${v.total} ka batch</b> · ${esc(v.created_by || "")} · ${esc(fmtTime(v.created_at))}</p>
+      <p class="muted">Jo orders kisi stage pe ruke hain unhe aage badhao, pichhe bhejo ya cancel karo. Har badlaav remark me likha jayega.</p>
+      ${(v.groups || []).map((g, i) => `<div class="card" style="border:1px solid var(--line);margin-top:10px">
+          <div class="row between"><b>${esc(g.stage)}${g.person ? " – " + esc(g.person) : ""}</b><b style="font-size:18px">${g.n}</b></div>
+          <details><summary class="muted">Orders dekho</summary><div class="muted" style="margin-top:4px">${(g.orders || []).slice(0, 200).map(esc).join(", ")}${g.n > 200 ? " … +" + (g.n - 200) : ""}</div></details>
+          ${g.stage === "Cancelled" ? "" : `<div class="row" style="margin-top:8px;flex-wrap:wrap">
+            <label for="gs${i}" style="position:absolute;left:-9999px">Kahan bhejna hai</label>
+            <select id="gs${i}" class="grow">${stageOptions(v.all_stages || [], nextStageId(v.all_stages || [], g.stage))}</select>
+            <input id="gn${i}" class="grow" placeholder="Note (optional)">
+            <button class="primary" data-g="${i}">Ye ${g.n} bhejo</button></div>`}
+        </div>`).join("")}
+      <div class="card" style="border:1px solid var(--line);margin-top:10px">
+        <b>Sirf ek ya kuch order</b>
+        <label for="one">Order ID / AWB (comma se alag)</label><input id="one" placeholder="SP1234, SP5678">
+        <div class="row" style="margin-top:8px;flex-wrap:wrap">
+          <select id="ones" class="grow">${opts}</select><input id="onen" class="grow" placeholder="Note (optional)">
+          <button class="primary" id="onego">Bhejo</button></div>
+      </div></div>`;
+    $modal.hidden = false;
+    document.getElementById("mclose").onclick = closeModal;
+    const refresh = () => { if (after) after(); openBatchManage(code, after); };
+    $modal.querySelectorAll("[data-g]").forEach((b) => b.onclick = async () => {
+      const i = Number(b.dataset.g), g = v.groups[i];
+      try { if (await doAdminMove(g.orders, document.getElementById("gs" + i).value, document.getElementById("gn" + i).value.trim(), v.code)) refresh(); }
+      catch (e) { toast(e.message); }
+    });
+    document.getElementById("onego").onclick = async () => {
+      const codes = document.getElementById("one").value.split(/[,\s]+/).filter(Boolean);
+      if (!codes.length) return toast("Order ID likho");
+      try { if (await doAdminMove(codes, document.getElementById("ones").value, document.getElementById("onen").value.trim(), v.code)) refresh(); }
+      catch (e) { toast(e.message); }
+    };
+  }
+  function goSearch(code) {
+    store.set("lastSearch", code);
+    if ((location.hash || "").slice(1) === "search") viewSearch(); else location.hash = "#search";
+  }
+
   // ---------- dashboard ----------
   async function viewDash() {
     $app.innerHTML = `<div class="center muted">Loading…</div>`;
@@ -511,6 +632,7 @@
       let d;
       try { d = await rpc("dashboard", { p_token: T() }); } catch (e) { return showError(e); }
       if ((location.hash || "").slice(1) !== "dash") return;
+      const pr = d.priority || [];
       $app.innerHTML = `
         <div class="row between"><div><div class="muted">Live · ${esc(fmtTime(new Date()))}</div><h1>Production</h1></div>
           <button id="rf">Refresh</button></div>
@@ -519,6 +641,18 @@
           <div class="card stat"><b style="color:#047857">${d.packed_today}</b><span>Aaj packed</span></div>
           <div class="card stat"><b style="color:#B91C1C">${d.stuck}</b><span>Atke hue</span></div>
         </div>
+        <h2>Priority orders (${pr.length})</h2>
+        <div class="prio-box" style="margin-top:0">
+          ${pr.map((x) => `<div class="prio-item row">
+              <div class="grow"><button class="link" style="padding:0" data-go="${esc(x.order_no)}"><b>${esc(x.order_no)}</b></button>
+                <div class="muted">${esc(x.stage || "Scan nahi hua")}${x.person ? " – " + esc(x.person) : ""}${x.stage_since ? " · " + esc(ago(x.stage_since)) + " se" : ""}${x.priority_note ? " · " + esc(x.priority_note) : ""}</div></div>
+              <button class="link danger" data-unprio="${esc(x.order_no)}">Hatao</button></div>`).join("") || `<div class="muted">Abhi koi priority order nahi</div>`}
+          <form id="pf" class="row" style="margin-top:10px;flex-wrap:wrap">
+            <label for="pcode" style="position:absolute;left:-9999px">Order ID</label>
+            <input id="pcode" class="grow" placeholder="Order ID / AWB (comma se kai)">
+            <input id="pnote" class="grow" placeholder="Wajah (optional)">
+            <button class="primary">Priority lagao</button></form>
+        </div>
         <h2>Kaunse stage pe kitne orders</h2>
         <div class="list">${d.stages.map((s, i) => `<div>
             <span class="badge">${i + 1}</span>
@@ -526,16 +660,16 @@
             <div style="text-align:right"><b style="font-size:18px">${s.count}</b>${s.stuck ? `<div style="color:#B91C1C;font-size:12px">${s.stuck} atke</div>` : ""}</div>
           </div>`).join("")}</div>
         <p class="muted">Aakhri stage pe aaj ke packed orders dikhte hain.</p>
-        ${d.stuck_list.length ? `<h2>Atke hue orders</h2><div class="list">${d.stuck_list.map((x) => `<div>
-            <div class="grow"><b>${esc(x.order_no)}</b><div class="muted">${esc(x.stage)} · ${esc(x.person || "")}</div></div>
+        ${d.stuck_list.length ? `<h2>Atke hue orders (tap karke clear karo)</h2><div class="list">${d.stuck_list.map((x) => `<div>
+            <div class="grow"><button class="link" style="padding:0" data-go="${esc(x.order_no)}"><b>${esc(x.order_no)}</b></button><div class="muted">${esc(x.stage)} · ${esc(x.person || "")}</div></div>
             <span style="color:#B91C1C;font-size:13px">${esc(ago(x.stage_since))}</span></div>`).join("")}</div>` : ""}
         ${d.flags.length ? `<h2>Problems (flags)</h2><div class="list">${d.flags.map((f) => `<div>
-            <div class="grow"><b>${esc(f.order_no)}</b> · ${esc(f.reason)}<div class="muted">${esc(f.person || "")} · ${esc(fmtTime(f.created_at))}</div></div>
+            <div class="grow"><button class="link" style="padding:0" data-go="${esc(f.order_no)}"><b>${esc(f.order_no)}</b></button> · ${esc(f.reason)}<div class="muted">${esc(f.person || "")} · ${esc(fmtTime(f.created_at))}</div></div>
             <button class="link" data-res="${f.id}">Solve</button></div>`).join("")}</div>` : ""}
         ${(d.batches || []).length ? `<h2>Batches (pichhle 3 din) – kitne ka bana, abhi kahan hai</h2>
           <div class="list">${d.batches.map((b) => `<div style="display:block">
-            <div class="row between"><b>${esc(b.code)}</b><span class="muted">${esc(fmtTime(b.created_at))}</span></div>
-            <div class="muted"><b style="color:#111827">${b.total} ka batch</b> · ${esc(b.created_by || "")}${b.created_stage ? " (" + esc(b.created_stage) + ")" : ""}</div>
+            <div class="row between"><b>${esc(b.code)}</b><button class="link" data-manage="${esc(b.code)}">Manage</button></div>
+            <div class="muted"><b style="color:#111827">${b.total} ka batch</b> · ${esc(b.created_by || "")}${b.created_stage ? " (" + esc(b.created_stage) + ")" : ""} · ${esc(fmtTime(b.created_at))}</div>
             <div class="spread">${(b.spread || []).map((s) => `<span class="chip gray">${esc(s.stage)}${s.person ? " – " + esc(s.person) : ""}: <b style="color:#111827">${s.n}</b></span>`).join("")}</div>
           </div>`).join("")}</div>` : ""}
         <h2>Team ke remarks (baatcheet)</h2>
@@ -544,9 +678,21 @@
       $app.querySelectorAll("[data-res]").forEach((b) => b.onclick = async () => {
         try { await rpc("resolve_flag", { p_token: T(), p_flag_id: Number(b.dataset.res) }); load(); } catch (e) { toast(e.message); }
       });
+      $app.querySelectorAll("[data-go]").forEach((b) => b.onclick = () => goSearch(b.dataset.go));
+      $app.querySelectorAll("[data-manage]").forEach((b) => b.onclick = () => openBatchManage(b.dataset.manage, load));
+      $app.querySelectorAll("[data-unprio]").forEach((b) => b.onclick = async () => {
+        try { await rpc("set_priority", { p_token: T(), p_codes: [b.dataset.unprio], p_on: false, p_note: null }); toast("Priority hata di"); load(); }
+        catch (e) { toast(e.message); }
+      });
+      document.getElementById("pf").onsubmit = async (ev) => {
+        ev.preventDefault();
+        const codes = val("pcode").split(/[,\s]+/).filter(Boolean); if (!codes.length) return;
+        try { const r = await rpc("set_priority", { p_token: T(), p_codes: codes, p_on: true, p_note: val("pnote") || null }); toast(r.updated + " order PRIORITY ho gaye"); load(); }
+        catch (e) { toast(e.message); }
+      };
     };
     await load();
-    refreshTimer = setInterval(load, 30000);
+    refreshTimer = setInterval(() => { if ($modal.hidden && !document.activeElement.matches("input,select,textarea")) load(); }, 30000);
   }
 
   // ---------- search ----------
@@ -566,14 +712,26 @@
       box.innerHTML = `<div class="center muted">Dhoondh rahe hain…</div>`;
       try {
         const o = await rpc("order_search", { p_token: T(), p_code: q });
-        const ev = o.events || [];
+        const ev = o.events || [], code = o.order_no || o.awb;
+        const status = o.cancelled ? `<span class="chip" style="background:#FEF2F2;color:#B91C1C">Cancelled</span>`
+          : `<span class="chip ${o.done ? "" : "blue"}">${o.done ? "Packed" : "Abhi: " + esc(o.current_stage || "-")}</span>`;
         box.innerHTML = `
           <div class="card" style="margin-top:14px">
-            <div class="row between"><h1>${esc(o.order_no || o.awb)}</h1>
-              <span class="chip ${o.done ? "" : "blue"}">${o.done ? "Packed" : "Abhi: " + esc(o.current_stage || "-")}</span></div>
+            ${o.priority ? `<div class="prio-banner">PRIORITY${o.priority_note ? " – " + esc(o.priority_note) : ""}</div>` : ""}
+            <div class="row between"><h1>${esc(code)}</h1>${status}</div>
             <div class="muted" style="margin-top:4px">${o.awb ? "AWB " + esc(o.awb) : ""} ${o.details ? "· " + esc(o.details) : ""}</div>
-            ${o.current_user ? `<div style="margin-top:8px">Abhi kiske paas: <b>${esc(o.current_user)}</b> · ${esc(ago(o.stage_since))} se</div>` : ""}
+            ${o.current_user && !o.cancelled ? `<div style="margin-top:8px">Abhi kiske paas: <b>${esc(o.current_user)}</b> · ${esc(ago(o.stage_since))} se</div>` : ""}
           </div>
+          ${isBoss() ? `<div class="card" style="margin-top:10px;border:1px solid #DDD6FE">
+              <b style="color:#5B21B6">Admin control</b>
+              <div class="row" style="margin-top:8px;flex-wrap:wrap">
+                <label for="as" style="position:absolute;left:-9999px">Kahan bhejna hai</label>
+                <select id="as" class="grow">${stageOptions(o.all_stages || [], nextStageId(o.all_stages || [], o.current_stage))}</select>
+                <input id="an" class="grow" placeholder="Note (optional)">
+                <button class="primary" id="ago">Bhejo</button></div>
+              <div class="row" style="margin-top:8px">
+                <button id="aprio" class="grow">${o.priority ? "Priority hatao" : "PRIORITY lagao"}</button></div>
+            </div>` : ""}
           <h2>Timeline</h2>
           <div class="card timeline">${ev.map((e, i) => `<div>
               <div><div class="dot ${i === ev.length - 1 && !o.done ? "now" : ""}"></div>${i < ev.length - 1 ? '<div class="bar"></div>' : ""}</div>
@@ -581,11 +739,22 @@
                 <div class="muted">${esc(fmtTime(e.created_at))}${e.batch ? " · " + esc(e.batch) : ""}</div></div></div>`).join("") || `<div class="muted">Abhi tak koi scan nahi</div>`}</div>
           ${(o.batches || []).length ? `<p class="muted">Batch: ${o.batches.map(esc).join(", ")}</p>` : ""}
           <h2>Remarks</h2>
-          <div class="card">${remarksHtml(o.remarks) || `<div class="muted">Koi remark nahi</div>`}${remarkForm(o.order_no || o.awb, "Is order pe remark likho…")}</div>
+          <div class="card">${remarksHtml(o.remarks) || `<div class="muted">Koi remark nahi</div>`}${remarkForm(code, "Is order pe remark likho…")}</div>
           ${(o.flags || []).length ? `<h2>Flags</h2><div class="list">${o.flags.map((f) => `<div><div class="grow">${esc(f.reason)}
             <div class="muted">${esc(f.person || "")} · ${esc(fmtTime(f.created_at))}</div></div>
             <span class="muted">${f.resolved ? "Solved" : "Open"}</span></div>`).join("")}</div>` : ""}`;
         bindRemarkForms(box, () => go());
+        const ag = document.getElementById("ago");
+        if (ag) ag.onclick = async () => {
+          try { if (await doAdminMove([code], val("as"), val("an"), null)) go(); } catch (e) { toast(e.message); }
+        };
+        const ap = document.getElementById("aprio");
+        if (ap) ap.onclick = async () => {
+          try {
+            await rpc("set_priority", { p_token: T(), p_codes: [code], p_on: !o.priority, p_note: o.priority ? null : (val("an") || null) });
+            toast(o.priority ? "Priority hata di" : "PRIORITY lag gaya"); go();
+          } catch (e) { toast(e.message); }
+        };
       } catch (e) { box.innerHTML = `<div class="result err">${esc(e.message)}</div>`; }
     };
     document.getElementById("sf").onsubmit = (ev) => { ev.preventDefault(); go(); };
