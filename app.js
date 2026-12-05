@@ -1,0 +1,625 @@
+/* Sirphire Order Tracker - basic version */
+(function () {
+  "use strict";
+  const CFG = window.APP_CONFIG || {};
+  const $app = document.getElementById("app");
+  const $nav = document.getElementById("nav");
+  const $toast = document.getElementById("toast");
+  const $modal = document.getElementById("modal");
+  const $print = document.getElementById("print-area");
+
+  // ---------- helpers ----------
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const store = {
+    get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+    del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+  };
+  function fmtTime(t) {
+    if (!t) return "";
+    const d = new Date(t);
+    return d.toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  }
+  function ago(t) {
+    if (!t) return "";
+    const m = Math.floor((Date.now() - new Date(t).getTime()) / 60000);
+    if (m < 1) return "abhi";
+    if (m < 60) return m + " min";
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + " ghante";
+    return Math.floor(h / 24) + " din " + (h % 24) + " ghante";
+  }
+  let toastTimer;
+  function toast(msg) {
+    $toast.textContent = msg; $toast.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => ($toast.hidden = true), 2600);
+  }
+  let audioCtx;
+  function beep(kind) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const tones = kind === "ok" ? [[880, 0.12]] : kind === "warn" ? [[520, 0.12], [520, 0.12]] : [[200, 0.35]];
+      let t = audioCtx.currentTime;
+      tones.forEach(([f, d]) => {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.frequency.value = f; o.connect(g); g.connect(audioCtx.destination);
+        g.gain.setValueAtTime(0.25, t); o.start(t); o.stop(t + d); t += d + 0.08;
+      });
+      if (navigator.vibrate) navigator.vibrate(kind === "ok" ? 80 : kind === "warn" ? [80, 60, 80] : 300);
+    } catch (e) {}
+  }
+
+  async function rpc(fn, args) {
+    if (!CFG.SUPABASE_URL || CFG.SUPABASE_URL.includes("YOUR-PROJECT")) {
+      throw new Error("config.js me Supabase URL aur key daalo");
+    }
+    const headers = { "Content-Type": "application/json", apikey: CFG.SUPABASE_ANON_KEY };
+    if (/^eyJ/.test(CFG.SUPABASE_ANON_KEY)) headers.Authorization = "Bearer " + CFG.SUPABASE_ANON_KEY;
+    let res;
+    try {
+      res = await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/rest/v1/rpc/" + fn, {
+        method: "POST", headers, body: JSON.stringify(args || {}),
+      });
+    } catch (e) { throw new Error("Internet nahi hai ya server tak nahi pahunch paaye"); }
+    const txt = await res.text();
+    let data = null;
+    try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = txt; }
+    if (!res.ok) {
+      const msg = (data && data.message) || "Kuch gadbad hui (" + res.status + ")";
+      if (msg.indexOf("LOGIN_REQUIRED") >= 0) { doLogout(true); throw new Error("Dobara login karo"); }
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  // ---------- session ----------
+  let session = store.get("session"); // {token, user}
+  const T = () => session && session.token;
+  function setSession(s) { session = s; store.set("session", s); }
+  function doLogout(silent) {
+    if (session && !silent) rpc("logout", { p_token: T() }).catch(() => {});
+    session = null; store.del("session"); stopCam();
+    lastResult = null; batchList = []; store.del("batchList");
+    location.hash = "#login"; render();
+  }
+
+  // ---------- nav ----------
+  const ICONS = {
+    scan: '<path d="M3 7V4h3M21 7V4h-3M3 17v3h3M21 17v3h-3M7 12h10"/>',
+    dash: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/>',
+    admin: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
+  };
+  function tabsFor(u) {
+    const t = [["scan", "Scan"]];
+    if (u.role === "admin" || u.role === "supervisor") t.push(["dash", "Dashboard"]);
+    t.push(["search", "Search"]);
+    if (u.role === "admin") t.push(["admin", "Admin"]);
+    return t;
+  }
+  function renderNav(view) {
+    if (!session) { $nav.hidden = true; return; }
+    $nav.hidden = false;
+    $nav.innerHTML = tabsFor(session.user).map(([k, l]) =>
+      `<a href="#${k}" class="${k === view ? "on" : ""}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">${ICONS[k]}</svg>${l}</a>`
+    ).join("");
+  }
+
+  // ---------- router ----------
+  let refreshTimer;
+  async function render() {
+    clearInterval(refreshTimer);
+    let view = (location.hash || "#scan").slice(1);
+    if (!session) {
+      stopCam(); renderNav(null);
+      let needs = false;
+      try { needs = await rpc("needs_setup"); } catch (e) { return showError(e); }
+      return needs ? viewSetup() : viewLogin();
+    }
+    const allowed = tabsFor(session.user).map((t) => t[0]);
+    if (!allowed.includes(view)) view = "scan";
+    if (view !== "scan") stopCam();
+    renderNav(view);
+    if (view === "scan") return viewScan();
+    if (view === "dash") return viewDash();
+    if (view === "search") return viewSearch();
+    if (view === "admin") return viewAdmin();
+  }
+  window.addEventListener("hashchange", render);
+  function showError(e) {
+    $app.innerHTML = `<div class="card" style="margin-top:20px"><b>Error</b><p class="muted">${esc(e.message)}</p>
+      <button onclick="location.reload()">Dobara try karo</button></div>`;
+  }
+
+  // ---------- setup / login ----------
+  function viewSetup() {
+    $app.innerHTML = `
+      <h1 style="margin-top:20px">Pehli baar setup</h1>
+      <p class="muted">Master admin (aap) ka account banao. Ye sirf ek baar hoga.</p>
+      <form id="f" class="card">
+        <label for="n">Naam</label><input id="n" required>
+        <label for="p">Mobile number</label><input id="p" inputmode="numeric" required>
+        <label for="pin">PIN (4-6 digit)</label><input id="pin" type="password" inputmode="numeric" required>
+        <div style="height:14px"></div><button class="primary big">Admin account banao</button>
+      </form>`;
+    document.getElementById("f").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const r = await rpc("setup_admin", { p_name: val("n"), p_phone: val("p"), p_pin: val("pin") });
+        setSession(r); location.hash = "#admin"; render();
+      } catch (e) { toast(e.message); }
+    };
+  }
+  function viewLogin() {
+    $app.innerHTML = `
+      <div style="text-align:center;margin:40px 0 20px"><img src="icon.svg" width="64" height="64" alt="">
+      <h1 style="margin-top:10px">Sirphire Order Tracker</h1></div>
+      <form id="f" class="card">
+        <label for="p">Mobile number</label><input id="p" inputmode="numeric" autocomplete="username" required>
+        <label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" required>
+        <div style="height:14px"></div><button class="primary big">Login</button>
+      </form>`;
+    document.getElementById("f").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const r = await rpc("login", { p_phone: val("p"), p_pin: val("pin") });
+        setSession(r); location.hash = "#scan"; render();
+      } catch (e) { toast(e.message); }
+    };
+  }
+  const val = (id) => document.getElementById(id).value.trim();
+
+  // ---------- scan ----------
+  let qr = null, busy = false, lastCode = "", lastAt = 0;
+  let mode = "single";            // single | batch
+  let batchList = store.get("batchList") || [];
+  let lastResult = null;
+
+  async function viewScan() {
+    try { session.user = await rpc("me", { p_token: T() }); setSession(session); } catch (e) { return showError(e); }
+    const u = session.user;
+    $app.innerHTML = `
+      <div class="row between">
+        <div><div class="muted">Namaste,</div><h1>${esc(u.name)}</h1></div>
+        <div style="text-align:right">
+          ${u.stage_name ? `<span class="chip">Stage ${esc(u.stage_position)} · ${esc(u.stage_name)}</span>` : `<span class="chip gray">Koi stage nahi</span>`}
+          <div><button class="link" id="logout">Logout</button></div>
+        </div>
+      </div>
+      ${u.stage_id ? "" : `<div class="alert amber">Aapko koi stage assign nahi hai, isliye scan nahi hoga. ${u.role === "admin" ? "Admin > Users me apna stage set karo." : "Admin se bolo."}</div>`}
+      <div class="seg" style="margin-top:14px">
+        <button id="m1" class="${mode === "single" ? "on" : ""}">Ek-ek order</button>
+        <button id="m2" class="${mode === "batch" ? "on" : ""}">Batch banao</button>
+      </div>
+      <p class="muted" style="margin:8px 2px">${mode === "single"
+        ? "Order ka barcode ya batch slip scan karo. Order aapke naam ho jayega."
+        : "Tray ke saare orders scan karo, phir 'Batch banao' dabao aur slip print karke tray pe lagao."}</p>
+      <div id="reader"><div class="cam-off"><button class="primary" id="camBtn">Camera chalu karo</button></div></div>
+      <form id="mf" class="row" style="margin-top:10px">
+        <label for="mcode" style="position:absolute;left:-9999px">Order ID ya AWB</label>
+        <input id="mcode" placeholder="Ya order ID / AWB type karo" autocomplete="off" class="grow">
+        <button class="primary">${mode === "single" ? "Le liya" : "Add"}</button>
+      </form>
+      <div id="res"></div>
+      <div id="batchBox"></div>
+      <div id="sum"></div>`;
+    document.getElementById("logout").onclick = () => doLogout();
+    document.getElementById("m1").onclick = () => { mode = "single"; viewScan(); };
+    document.getElementById("m2").onclick = () => { mode = "batch"; viewScan(); };
+    document.getElementById("camBtn").onclick = startCam;
+    document.getElementById("mf").onsubmit = (ev) => {
+      ev.preventDefault();
+      const c = val("mcode"); if (!c) return;
+      document.getElementById("mcode").value = "";
+      handleCode(c, true);
+    };
+    if (store.get("camOn")) startCam();
+    renderLastResult(); renderBatchBox(); loadSummary();
+  }
+
+  async function startCam() {
+    if (!window.Html5Qrcode) return toast("Scanner load nahi hua, internet check karo");
+    if (qr) return;
+    const el = document.getElementById("reader"); if (!el) return;
+    el.innerHTML = "";
+    const F = window.Html5QrcodeSupportedFormats;
+    try {
+      qr = new Html5Qrcode("reader", {
+        verbose: false,
+        formatsToSupport: [F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.EAN_8, F.UPC_A, F.ITF, F.CODABAR, F.QR_CODE],
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+      });
+      await qr.start({ facingMode: "environment" },
+        { fps: 15, qrbox: (w, h) => ({ width: Math.floor(w * 0.9), height: Math.floor(Math.min(h * 0.6, 160)) }) },
+        (text) => handleCode(text, false), () => {});
+      store.set("camOn", true);
+    } catch (e) {
+      qr = null; store.set("camOn", false);
+      el.innerHTML = `<div class="cam-off" style="flex-direction:column;gap:8px;color:#fff;padding:16px;text-align:center">
+        Camera nahi khula. Browser me camera permission do (HTTPS link pe hi chalega).
+        <button class="primary" id="camBtn">Dobara try karo</button></div>`;
+      document.getElementById("camBtn").onclick = startCam;
+    }
+  }
+  function stopCam() {
+    if (!qr) return;
+    const q = qr; qr = null;
+    q.stop().then(() => q.clear()).catch(() => {});
+  }
+
+  async function handleCode(raw, manual) {
+    const code = String(raw).trim().toUpperCase();
+    if (!code) return;
+    const now = Date.now();
+    if (!manual && code === lastCode && now - lastAt < 3000) return; // same barcode baar baar na pade
+    lastCode = code; lastAt = now;
+
+    if (mode === "batch" && !code.startsWith("B-")) {
+      if (batchList.includes(code)) { beep("warn"); toast(code + " pehle se list me hai"); return; }
+      batchList.unshift(code); store.set("batchList", batchList); beep("ok");
+      renderBatchBox(); return;
+    }
+    if (busy) return;
+    busy = true;
+    try {
+      const r = await rpc("scan", { p_token: T(), p_code: code });
+      lastResult = r;
+      beep(r.type === "batch" ? (r.warn ? "warn" : "ok") : (r.status === "ok" ? "ok" : "warn"));
+    } catch (e) {
+      lastResult = { type: "error", message: e.message, code };
+      beep("err");
+    } finally { busy = false; }
+    renderLastResult(); loadSummary();
+  }
+
+  function renderLastResult() {
+    const box = document.getElementById("res"); if (!box) return;
+    const r = lastResult;
+    if (!r) { box.innerHTML = ""; return; }
+    if (r.type === "error") {
+      box.innerHTML = `<div class="result err"><div class="t">${esc(r.code)}</div><div>${esc(r.message)}</div></div>`;
+      return;
+    }
+    if (r.type === "batch") {
+      const rows = (r.results || []).map((x) => `<div>
+          <div class="grow"><b>${esc(x.order_no)}</b><div class="muted">${esc(x.details || "")} ${x.status !== "ok" ? "· " + esc(x.message) : ""}</div></div>
+          <button class="link danger" data-rm="${esc(x.order_no)}">Batch se hatao</button></div>`).join("");
+      box.innerHTML = `<div class="result ${r.warn ? "warn" : "ok"}">
+          <div class="t">Batch ${esc(r.code)}: ${r.count} orders aapke paas</div>
+          <div class="muted">${r.ok} theek · ${r.warn} warning · ${r.already} pehle se</div></div>
+        <h2>Is batch ke orders (jo tray me nahi hai use hatao)</h2><div class="list">${rows || "<div>Khali batch</div>"}</div>
+        <div class="row" style="margin-top:8px"><button id="undo" class="grow">Undo (galti se scan)</button></div>`;
+      box.querySelectorAll("[data-rm]").forEach((b) => b.onclick = async () => {
+        try {
+          await rpc("batch_remove", { p_token: T(), p_batch_code: r.code, p_order_code: b.dataset.rm });
+          toast(b.dataset.rm + " batch se hata diya"); b.closest("div").remove();
+        } catch (e) { toast(e.message); }
+      });
+    } else {
+      const title = r.status === "ok" ? "Order aapke paas aa gaya" : r.status === "already" ? "Pehle se aapke paas" : "Dhyan do";
+      box.innerHTML = `<div class="result ${r.status}">
+          <div class="row between"><div class="t">${esc(r.order_no)}</div><span class="muted">${esc(title)}</span></div>
+          ${r.details ? `<div>${esc(r.details)}</div>` : ""}
+          ${r.status !== "ok" ? `<div style="margin-top:4px">${esc(r.message)}</div>` : ""}
+          <div class="muted" style="margin-top:6px">${r.prev_stage ? `Pichla: ${esc(r.prev_stage)} (${esc(r.prev_user || "")}) · ${esc(fmtTime(r.prev_time))}` : "Pehli baar scan hua"}</div>
+          <div class="flags">
+            ${["Stock nahi hai", "Galat model", "Print kharab", "Glass nahi hai"].map((f) => `<button data-flag="${esc(f)}">${esc(f)}</button>`).join("")}
+            <button data-flag="__note">Note likho</button>
+          </div></div>
+        <div class="row" style="margin-top:8px"><button id="undo" class="grow">Undo (galti se scan)</button></div>`;
+      box.querySelectorAll("[data-flag]").forEach((b) => b.onclick = async () => {
+        let reason = b.dataset.flag;
+        if (reason === "__note") { reason = window.prompt("Problem likho:"); if (!reason) return; }
+        try { await rpc("flag_order", { p_token: T(), p_code: r.order_no, p_reason: reason }); toast("Flag lag gaya: " + reason); b.disabled = true; }
+        catch (e) { toast(e.message); }
+      });
+    }
+    const u = document.getElementById("undo");
+    if (u) u.onclick = async () => {
+      try { const x = await rpc("undo_last", { p_token: T() }); toast(x.undone + " scan wapas liya"); lastResult = null; renderLastResult(); loadSummary(); }
+      catch (e) { toast(e.message); }
+    };
+  }
+
+  function renderBatchBox() {
+    const box = document.getElementById("batchBox"); if (!box) return;
+    if (mode !== "batch") { box.innerHTML = ""; return; }
+    box.innerHTML = `
+      <div class="card" style="margin-top:12px">
+        <div class="row between"><b>${batchList.length} orders scan hue</b>
+          ${batchList.length ? `<button class="link danger" id="bclear">Sab hatao</button>` : ""}</div>
+        <div class="list" style="margin-top:8px;max-height:260px;overflow:auto;border:1px solid #F0F1F3">
+          ${batchList.map((c) => `<div><span class="grow">${esc(c)}</span><button class="link danger" data-x="${esc(c)}" aria-label="Hatao ${esc(c)}">✕</button></div>`).join("") || `<div class="muted">Abhi koi order nahi</div>`}
+        </div>
+        <div style="height:10px"></div>
+        <button class="primary big" id="bmake" ${batchList.length ? "" : "disabled"}>Batch banao (${batchList.length})</button>
+      </div>`;
+    box.querySelectorAll("[data-x]").forEach((b) => b.onclick = () => {
+      batchList = batchList.filter((c) => c !== b.dataset.x); store.set("batchList", batchList); renderBatchBox();
+    });
+    const clr = document.getElementById("bclear");
+    if (clr) clr.onclick = () => { if (confirm("Saare orders list se hata dein?")) { batchList = []; store.set("batchList", batchList); renderBatchBox(); } };
+    document.getElementById("bmake").onclick = async () => {
+      try {
+        const r = await rpc("create_batch", { p_token: T(), p_codes: batchList });
+        batchList = []; store.set("batchList", batchList); renderBatchBox(); loadSummary();
+        showSlip(r.code, r.count);
+      } catch (e) { toast(e.message); }
+    };
+  }
+
+  function slipSvg(code) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    try { window.JsBarcode(svg, code, { format: "CODE128", height: 70, width: 2.4, fontSize: 18, margin: 8 }); } catch (e) {}
+    return svg.outerHTML;
+  }
+  function showSlip(code, count) {
+    const u = session.user;
+    const html = `<div class="slip"><div style="font-size:22px;font-weight:700">${esc(code)}</div>
+      ${slipSvg(code)}<div>${count} orders · ${esc(u.name)} · ${esc(fmtTime(new Date()))}</div></div>`;
+    $modal.innerHTML = `<div class="sheet"><h1>Batch ban gaya</h1>
+      <p class="muted">Ye slip print karke tray pe lagao. Agla stage sirf ye barcode scan karega.</p>${html}
+      <div class="grid2" style="margin-top:14px"><button id="pclose">Band karo</button><button class="primary" id="pprint">Print slip</button></div></div>`;
+    $modal.hidden = false;
+    document.getElementById("pclose").onclick = () => { $modal.hidden = true; };
+    document.getElementById("pprint").onclick = () => { $print.innerHTML = html; window.print(); };
+  }
+
+  async function loadSummary() {
+    const box = document.getElementById("sum"); if (!box) return;
+    try {
+      const s = await rpc("my_summary", { p_token: T() });
+      box.innerHTML = `
+        <div class="grid2" style="margin-top:14px">
+          <div class="card stat"><b>${s.taken_today}</b><span>Aaj liye</span></div>
+          <div class="card stat"><b style="color:#B45309">${s.with_me}</b><span>Abhi mere paas</span></div>
+        </div>
+        <h2>Recent scans</h2>
+        <div class="list">${(s.recent || []).map((x) => `<div><div class="grow"><b>${esc(x.order_no)}</b>
+          <div class="muted">${esc(x.details || "")}${x.batch ? " · " + esc(x.batch) : ""}</div></div>
+          <span class="muted">${esc(fmtTime(x.created_at))}</span></div>`).join("") || `<div class="muted">Abhi tak koi scan nahi</div>`}</div>`;
+    } catch (e) { box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+  }
+
+  // ---------- dashboard ----------
+  async function viewDash() {
+    $app.innerHTML = `<div class="center muted">Loading…</div>`;
+    const load = async () => {
+      let d;
+      try { d = await rpc("dashboard", { p_token: T() }); } catch (e) { return showError(e); }
+      if ((location.hash || "").slice(1) !== "dash") return;
+      $app.innerHTML = `
+        <div class="row between"><div><div class="muted">Live · ${esc(fmtTime(new Date()))}</div><h1>Production</h1></div>
+          <button id="rf">Refresh</button></div>
+        <div class="grid3" style="margin-top:14px">
+          <div class="card stat" style="background:#111827;color:#fff"><b>${d.in_progress}</b><span style="color:#D1D5DB">Chal rahe</span></div>
+          <div class="card stat"><b style="color:#047857">${d.packed_today}</b><span>Aaj packed</span></div>
+          <div class="card stat"><b style="color:#B91C1C">${d.stuck}</b><span>Atke hue</span></div>
+        </div>
+        <h2>Kaunse stage pe kitne orders</h2>
+        <div class="list">${d.stages.map((s, i) => `<div>
+            <span class="badge">${i + 1}</span>
+            <div class="grow"><b>${esc(s.name)}</b><div class="muted">${esc(s.people || "Koi assign nahi")} · limit ${esc(s.limit_hours)} ghante</div></div>
+            <div style="text-align:right"><b style="font-size:18px">${s.count}</b>${s.stuck ? `<div style="color:#B91C1C;font-size:12px">${s.stuck} atke</div>` : ""}</div>
+          </div>`).join("")}</div>
+        <p class="muted">Aakhri stage pe aaj ke packed orders dikhte hain.</p>
+        ${d.stuck_list.length ? `<h2>Atke hue orders</h2><div class="list">${d.stuck_list.map((x) => `<div>
+            <div class="grow"><b>${esc(x.order_no)}</b><div class="muted">${esc(x.stage)} · ${esc(x.person || "")}</div></div>
+            <span style="color:#B91C1C;font-size:13px">${esc(ago(x.stage_since))}</span></div>`).join("")}</div>` : ""}
+        ${d.flags.length ? `<h2>Problems (flags)</h2><div class="list">${d.flags.map((f) => `<div>
+            <div class="grow"><b>${esc(f.order_no)}</b> · ${esc(f.reason)}<div class="muted">${esc(f.person || "")} · ${esc(fmtTime(f.created_at))}</div></div>
+            <button class="link" data-res="${f.id}">Solve</button></div>`).join("")}</div>` : ""}`;
+      document.getElementById("rf").onclick = load;
+      $app.querySelectorAll("[data-res]").forEach((b) => b.onclick = async () => {
+        try { await rpc("resolve_flag", { p_token: T(), p_flag_id: Number(b.dataset.res) }); load(); } catch (e) { toast(e.message); }
+      });
+    };
+    await load();
+    refreshTimer = setInterval(load, 30000);
+  }
+
+  // ---------- search ----------
+  function viewSearch() {
+    const last = store.get("lastSearch") || "";
+    $app.innerHTML = `
+      <h1>Order search</h1>
+      <form id="sf" class="row" style="margin-top:12px">
+        <label for="q" style="position:absolute;left:-9999px">Order ID ya AWB</label>
+        <input id="q" class="grow" placeholder="Order ID ya AWB" value="${esc(last)}" autocomplete="off">
+        <button class="primary">Dhoondo</button>
+      </form><div id="sr"></div>`;
+    const go = async () => {
+      const q = val("q"); if (!q) return;
+      store.set("lastSearch", q);
+      const box = document.getElementById("sr");
+      box.innerHTML = `<div class="center muted">Dhoondh rahe hain…</div>`;
+      try {
+        const o = await rpc("order_search", { p_token: T(), p_code: q });
+        const ev = o.events || [];
+        box.innerHTML = `
+          <div class="card" style="margin-top:14px">
+            <div class="row between"><h1>${esc(o.order_no || o.awb)}</h1>
+              <span class="chip ${o.done ? "" : "blue"}">${o.done ? "Packed" : "Abhi: " + esc(o.current_stage || "-")}</span></div>
+            <div class="muted" style="margin-top:4px">${o.awb ? "AWB " + esc(o.awb) : ""} ${o.details ? "· " + esc(o.details) : ""}</div>
+            ${o.current_user ? `<div style="margin-top:8px">Abhi kiske paas: <b>${esc(o.current_user)}</b> · ${esc(ago(o.stage_since))} se</div>` : ""}
+          </div>
+          <h2>Timeline</h2>
+          <div class="card timeline">${ev.map((e, i) => `<div>
+              <div><div class="dot ${i === ev.length - 1 && !o.done ? "now" : ""}"></div>${i < ev.length - 1 ? '<div class="bar"></div>' : ""}</div>
+              <div class="item"><b>${esc(e.stage)} – ${esc(e.person)}</b>
+                <div class="muted">${esc(fmtTime(e.created_at))}${e.batch ? " · " + esc(e.batch) : ""}</div></div></div>`).join("") || `<div class="muted">Abhi tak koi scan nahi</div>`}</div>
+          ${(o.flags || []).length ? `<h2>Flags</h2><div class="list">${o.flags.map((f) => `<div><div class="grow">${esc(f.reason)}
+            <div class="muted">${esc(f.person || "")} · ${esc(fmtTime(f.created_at))}</div></div>
+            <span class="muted">${f.resolved ? "Solved" : "Open"}</span></div>`).join("")}</div>` : ""}`;
+      } catch (e) { box.innerHTML = `<div class="result err">${esc(e.message)}</div>`; }
+    };
+    document.getElementById("sf").onsubmit = (ev) => { ev.preventDefault(); go(); };
+    if (last) go();
+  }
+
+  // ---------- admin ----------
+  let adminTab = "stages";
+  async function viewAdmin() {
+    let d;
+    try { d = await rpc("admin_data", { p_token: T() }); } catch (e) { return showError(e); }
+    $app.innerHTML = `
+      <div class="muted" style="font-weight:600;color:#5B21B6">MASTER ADMIN</div>
+      <h1>${adminTab === "stages" ? "Stages" : adminTab === "users" ? "Users" : "Orders import"}</h1>
+      <div class="seg" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-top:12px">
+        <button data-t="stages" class="${adminTab === "stages" ? "on" : ""}">Stages</button>
+        <button data-t="users" class="${adminTab === "users" ? "on" : ""}">Users</button>
+        <button data-t="import" class="${adminTab === "import" ? "on" : ""}">Import</button>
+      </div><div id="ab"></div>`;
+    $app.querySelectorAll("[data-t]").forEach((b) => b.onclick = () => { adminTab = b.dataset.t; viewAdmin(); });
+    if (adminTab === "stages") adminStages(d);
+    else if (adminTab === "users") adminUsers(d);
+    else adminImport();
+  }
+
+  function adminStages(d) {
+    const box = document.getElementById("ab");
+    box.innerHTML = `
+      <h2>Stages ka order (upar se neeche)</h2>
+      <div class="list">${d.stages.map((s, i) => `<div style="${s.active ? "" : "opacity:.5"}">
+          <span class="badge">${i + 1}</span>
+          <div class="grow"><b>${esc(s.name)}</b><div class="muted">Limit ${esc(s.limit_hours)} ghante${s.active ? "" : " · Band"}</div></div>
+          <button class="link" data-up="${s.id}" aria-label="Upar">↑</button>
+          <button class="link" data-down="${s.id}" aria-label="Neeche">↓</button>
+          <button class="link" data-edit="${s.id}">Edit</button></div>`).join("")}</div>
+      <form id="sf" class="card" style="margin-top:14px">
+        <b id="sfTitle">Naya stage</b>
+        <input type="hidden" id="sid">
+        <label for="sname">Naam</label><input id="sname" required>
+        <label for="slimit">Time limit (ghante) – isse zyada ruka to "atka hua"</label><input id="slimit" type="number" step="0.5" value="24">
+        <label class="row" style="color:var(--ink)"><input id="sactive" type="checkbox" checked style="width:20px;min-height:20px"> Active</label>
+        <div class="grid2" style="margin-top:10px"><button type="button" id="sreset">Clear</button><button class="primary">Save</button></div>
+      </form>`;
+    const move = async (id, dir) => { try { await rpc("move_stage", { p_token: T(), p_id: id, p_dir: dir }); viewAdmin(); } catch (e) { toast(e.message); } };
+    box.querySelectorAll("[data-up]").forEach((b) => b.onclick = () => move(Number(b.dataset.up), -1));
+    box.querySelectorAll("[data-down]").forEach((b) => b.onclick = () => move(Number(b.dataset.down), 1));
+    box.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => {
+      const s = d.stages.find((x) => x.id === Number(b.dataset.edit));
+      document.getElementById("sfTitle").textContent = "Edit: " + s.name;
+      document.getElementById("sid").value = s.id; document.getElementById("sname").value = s.name;
+      document.getElementById("slimit").value = s.limit_hours; document.getElementById("sactive").checked = s.active;
+      document.getElementById("sf").scrollIntoView({ behavior: "smooth" });
+    });
+    document.getElementById("sreset").onclick = () => viewAdmin();
+    document.getElementById("sf").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const id = val("sid");
+      try {
+        await rpc("save_stage", { p_token: T(), p_id: id ? Number(id) : null, p_name: val("sname"),
+          p_limit: Number(val("slimit") || 24), p_active: document.getElementById("sactive").checked });
+        toast("Stage save ho gaya"); viewAdmin();
+      } catch (e) { toast(e.message); }
+    };
+  }
+
+  function adminUsers(d) {
+    const box = document.getElementById("ab");
+    const roleName = { admin: "Master admin", supervisor: "Supervisor", member: "Member" };
+    box.innerHTML = `
+      <h2>Team</h2>
+      <div class="list">${d.users.map((u) => `<div style="${u.active ? "" : "opacity:.5"}">
+          <div class="grow"><b>${esc(u.name)}</b><div class="muted">${esc(u.stage_name || "Koi stage nahi")} · ${esc(roleName[u.role])} · ${esc(u.phone)}${u.active ? "" : " · Band"}</div></div>
+          <button class="link" data-edit="${u.id}">Edit</button></div>`).join("")}</div>
+      <form id="uf" class="card" style="margin-top:14px">
+        <b id="ufTitle">Naya user</b>
+        <input type="hidden" id="uid">
+        <label for="uname">Naam</label><input id="uname" required>
+        <label for="uphone">Mobile number (login ke liye)</label><input id="uphone" inputmode="numeric" required>
+        <label for="upin">PIN <span id="pinHint">(4-6 digit)</span></label><input id="upin" type="password" inputmode="numeric">
+        <label for="urole">Role</label>
+        <select id="urole"><option value="member">Member – sirf scan</option><option value="supervisor">Supervisor – scan + dashboard</option><option value="admin">Master admin – sab kuch</option></select>
+        <label for="ustage">Stage</label>
+        <select id="ustage"><option value="">Koi stage nahi</option>${d.stages.filter((s) => s.active).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("")}</select>
+        <label class="row" style="color:var(--ink)"><input id="uactive" type="checkbox" checked style="width:20px;min-height:20px"> Active (band karne pe login nahi kar payega)</label>
+        <div class="grid2" style="margin-top:10px"><button type="button" id="ureset">Clear</button><button class="primary">Save</button></div>
+      </form>`;
+    box.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => {
+      const u = d.users.find((x) => x.id === Number(b.dataset.edit));
+      document.getElementById("ufTitle").textContent = "Edit: " + u.name;
+      document.getElementById("uid").value = u.id; document.getElementById("uname").value = u.name;
+      document.getElementById("uphone").value = u.phone; document.getElementById("upin").value = "";
+      document.getElementById("pinHint").textContent = "(khali chhodo to purana PIN rahega)";
+      document.getElementById("urole").value = u.role; document.getElementById("ustage").value = u.stage_id || "";
+      document.getElementById("uactive").checked = u.active;
+      document.getElementById("uf").scrollIntoView({ behavior: "smooth" });
+    });
+    document.getElementById("ureset").onclick = () => viewAdmin();
+    document.getElementById("uf").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const id = val("uid"), stage = val("ustage");
+      try {
+        await rpc("save_user", { p_token: T(), p_id: id ? Number(id) : null, p_name: val("uname"), p_phone: val("uphone"),
+          p_pin: val("upin") || null, p_role: val("urole"), p_stage_id: stage ? Number(stage) : null,
+          p_active: document.getElementById("uactive").checked });
+        toast("User save ho gaya");
+        if (id && Number(id) === session.user.id) { session.user = await rpc("me", { p_token: T() }); setSession(session); }
+        viewAdmin();
+      } catch (e) { toast(e.message); }
+    };
+  }
+
+  function parseCsv(text) {
+    const rows = []; let row = [], cell = "", q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) {
+        if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+        else if (ch === '"') q = false; else cell += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === "," || ch === "\t") { row.push(cell); cell = ""; }
+      else if (ch === "\n" || ch === "\r") {
+        if (ch === "\r" && text[i + 1] === "\n") i++;
+        row.push(cell); cell = ""; if (row.some((c) => c.trim())) rows.push(row); row = [];
+      } else cell += ch;
+    }
+    row.push(cell); if (row.some((c) => c.trim())) rows.push(row);
+    return rows;
+  }
+  function adminImport() {
+    const box = document.getElementById("ab");
+    box.innerHTML = `
+      <p class="muted" style="margin-top:12px">Shiprocket se orders ki CSV export karo aur yahan file chuno, ya text paste karo.
+      Isse AWB aur order ID dono jud jayenge, aur scan pe model/details dikhega. Ye zaroori nahi hai – bina import ke bhi
+      scan karne pe order apne aap ban jata hai.</p>
+      <div class="card">
+        <label for="file">CSV file</label><input id="file" type="file" accept=".csv,text/csv" style="padding-top:10px">
+        <label for="csv">Ya paste karo (order_id, awb, details – har line me ek order)</label>
+        <textarea id="csv" placeholder="SP1001, 1234567890, iPhone 15 Black x2"></textarea>
+        <div style="height:10px"></div><button class="primary big" id="imp">Import karo</button>
+        <div id="impr" class="muted" style="margin-top:8px"></div>
+      </div>`;
+    document.getElementById("file").onchange = (ev) => {
+      const f = ev.target.files[0]; if (!f) return;
+      const rd = new FileReader(); rd.onload = () => { document.getElementById("csv").value = rd.result; }; rd.readAsText(f);
+    };
+    document.getElementById("imp").onclick = async () => {
+      const rows = parseCsv(document.getElementById("csv").value);
+      if (!rows.length) return toast("Kuch data nahi mila");
+      const head = rows[0].map((h) => h.toLowerCase().trim());
+      const find = (re) => head.findIndex((h) => re.test(h));
+      let iNo = find(/order\s*(id|no|number)|channel order/), iAwb = find(/awb/),
+          iDet = find(/product\s*name|item|sku|product/);
+      let data = rows;
+      if (iNo >= 0 || iAwb >= 0) { data = rows.slice(1); } else { iNo = 0; iAwb = 1; iDet = 2; }
+      const items = data.map((r) => ({ order_no: (r[iNo] || "").trim(), awb: iAwb >= 0 ? (r[iAwb] || "").trim() : "",
+        details: iDet >= 0 ? (r[iDet] || "").trim() : "" })).filter((x) => x.order_no || x.awb);
+      const out = document.getElementById("impr");
+      let n = 0, u = 0;
+      try {
+        for (let i = 0; i < items.length; i += 500) {
+          out.textContent = `Import ho raha hai… ${i}/${items.length}`;
+          const r = await rpc("import_orders", { p_token: T(), p_rows: items.slice(i, i + 500) });
+          n += r.new; u += r.updated;
+        }
+        out.textContent = `Ho gaya: ${n} naye, ${u} update hue.`;
+      } catch (e) { out.textContent = e.message; }
+    };
+  }
+
+  render();
+})();
